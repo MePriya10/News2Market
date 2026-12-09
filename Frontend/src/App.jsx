@@ -290,99 +290,234 @@ const TabCorr = () => {
   );
 };
 
+
 const TabAI = ({ cur, items }) => {
-  const [per, setPer] = useState(0);
-  const [sty, setSty] = useState(0);
   const [status, setStatus] = useState('idle');
-  const [step, setStep] = useState(0);
-  const [typedTxt, setTypedTxt] = useState('');
-  
-  const PER = ['Today', 'Last 3 days', 'This week'];
-  const STY = ['Simple', 'Analyst'];
-  
-  useEffect(() => { setStatus('idle'); }, [cur, per, sty]);
+  const [briefing, setBriefing] = useState('');
+  const [error, setError] = useState('');
+  const [recordCount, setRecordCount] = useState(0);
 
-  const handleGen = () => {
-    setStatus('generating'); setStep(0);
-    const st = ['Reading ' + items.length + ' headlines', 'Grouping by event type', 'Comparing both sentiment models', 'Writing the briefing'];
-    let i = 0;
-    const t = setInterval(() => {
-      i++;
-      if (i >= st.length) { clearInterval(t); setStatus('generated'); typeText(); } else setStep(i);
-    }, 600);
+  useEffect(() => {
+    setStatus('idle');
+    setBriefing('');
+    setError('');
+    setRecordCount(0);
+  }, [cur]);
+
+  const handleGen = async () => {
+    setStatus('generating');
+    setBriefing('');
+    setError('');
+
+    try {
+      const response = await fetch('http://127.0.0.1:8000/api/briefing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticker: CO[cur].s })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || data.message || 'Briefing generation failed');
+      }
+
+      setBriefing(data.briefing || '');
+      setRecordCount(data.records_count || 0);
+      setStatus('generated');
+    } catch (err) {
+      setError(err.message || 'Unable to connect to backend');
+      setStatus('error');
+    }
   };
 
-  const typeText = () => {
-    const avg = items.reduce((a, n) => a + score(n), 0) / items.length;
-    const lab = avg > .15 ? 'Positive' : avg < -.15 ? 'Negative' : 'Neutral';
-    const ag = items.filter(n => n[3] === n[5]).length;
-    const when = ['today', 'over the last 3 days', 'this week'][per];
-    const lead = lab === 'Positive' ? 'leaned positive' : lab === 'Negative' ? 'leaned negative' : 'was mixed';
-    const P = items.filter(n => n[3] === 'Positive');
-    const N = items.filter(n => n[3] === 'Negative');
-    
-    const txt = sty === 0 
-      ? `News about ${CO[cur].n} ${when} ${lead}. ${P.length ? 'On the good side: ' + P[0][2] + '. ' : ''}${N.length ? 'On the worry side: ' + N[0][2] + '. ' : ''}Earlier results suggest price reacts more clearly to earnings news than to other types, so watch that first.`
-      : `Net FinBERT sentiment is ${avg >= 0 ? '+' : ''}${avg.toFixed(2)} across ${items.length} headlines ${when}. The two models agree on ${ag} of ${items.length}; disagreements cluster around finance-specific wording. In the sample, earnings (r 0.42) and regulatory items (r 0.27) show the strongest next-day link.`;
-    
-    setTypedTxt('');
-    let i = 0;
-    const t = setInterval(() => {
-      i++; setTypedTxt(txt.slice(0, i));
-      if (i >= txt.length) clearInterval(t);
-    }, 14);
-  };
+  const cleanText = text => text
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/`/g, '')
+    .replace(/^\s*[-•]\s*/, '')
+    .trim();
 
-  const W = { Earnings: 'Price reaction to the earnings tone tomorrow', Regulatory: 'Follow-up statements from the regulator within 3 days', Product: 'Early demand signals after the launch', Management: 'Who replaces the departing executive', Macro: 'Currency and rate moves that touch the sector' };
-  const avg = items.reduce((a, n) => a + score(n), 0) / items.length;
-  const lab = avg > .15 ? 'Positive' : avg < -.15 ? 'Negative' : 'Neutral';
+  const renderBriefing = () => {
+    const lines = briefing.split('\n');
+    const sections = [];
+    let current = null;
+    let tableRows = [];
+
+    const saveTable = () => {
+      const rows = tableRows
+        .filter(row => !/^\|?[\s:|-]+\|?$/.test(row))
+        .map(row => row.replace(/^\|/, '').replace(/\|$/, '')
+          .split('|').map(cell => cleanText(cell.trim())));
+
+      if (rows.length > 1) {
+        if (!current) {
+          current = { title: 'Market Briefing', content: [] };
+          sections.push(current);
+        }
+        current.content.push({ type: 'table', rows });
+      }
+      tableRows = [];
+    };
+
+    lines.forEach(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+
+      if (trimmed.includes('|') && trimmed.split('|').length >= 3) {
+        tableRows.push(trimmed);
+        return;
+      }
+
+      if (tableRows.length) saveTable();
+
+      const heading = cleanText(trimmed);
+      const isHeading =
+        /^(SECTION\s*)?\d+\s*[:.)-]\s*/i.test(heading) ||
+        /^(NEWS SUMMARY|NEWS EXPLAINED|WHY THESE NEWS MATTER|SENTIMENT COMPARISON|SENTIMENT ANALYSIS|KEY TAKEAWAYS|KEY FINDINGS|FINAL SUMMARY|FINAL TAKEAWAY|OVERALL OUTCOME|LIMITATIONS|CONCLUSION)\s*:?\s*$/i.test(heading);
+
+      if (isHeading) {
+        current = {
+          title: heading
+            .replace(/^(SECTION\s*)?\d+\s*[:.)-]\s*/i, '')
+            .replace(/:$/, '').trim(),
+          content: []
+        };
+        sections.push(current);
+        return;
+      }
+
+      if (!current) {
+        current = { title: 'Market Briefing', content: [] };
+        sections.push(current);
+      }
+
+      current.content.push({ type: 'text', text: cleanText(trimmed) });
+    });
+
+    if (tableRows.length) saveTable();
+
+    return sections.map((section, index) => (
+      <section
+        key={index}
+        className={`mt-5 rounded-xl p-4 ${
+          /FINAL SUMMARY|FINAL TAKEAWAY|OVERALL OUTCOME|CONCLUSION/i.test(section.title)
+            ? 'border border-acc bg-acc/10'
+            : 'border border-line'
+        }`}
+      >
+        <h3 className="mb-3 font-semibold text-base">{section.title}</h3>
+
+        {section.content.map((item, i) => {
+          if (item.type === 'table') {
+            return (
+              <div key={i} className="scroll-x my-3">
+                <table className="w-full min-w-[400px] border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-line">
+                      {item.rows[0].map((cell, j) => (
+                        <th key={j} className="p-3 font-semibold text-mute">{cell}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {item.rows.slice(1).map((row, j) => (
+                      <tr key={j} className="border-b border-line">
+                        {item.rows[0].map((_, k) => {
+                          const cell = row[k] || '';
+                          return (
+                            <td key={k} className="p-3 align-top">
+                              <span className={
+                                /negative/i.test(cell) ? 'text-neg font-medium' :
+                                /positive/i.test(cell) ? 'text-pos font-medium' :
+                                /neutral/i.test(cell) ? 'text-mute font-medium' : ''
+                              }>{cell}</span>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          }
+
+          return (
+            <p key={i} className="mb-2 text-sm leading-7">{item.text}</p>
+          );
+        })}
+      </section>
+    ));
+  };
 
   return (
     <div className="view on">
       <div className="grid gap-4 lg:grid-cols-5">
         <div className="card p-5 lg:col-span-2">
           <h2 className="font-semibold">Generate AI summary</h2>
-          <p className="text-sm text-mute">Turns the selected company's event-tagged headlines into a short briefing.</p>
-          <p className="mt-4 text-sm font-medium">Company</p><p className="mt-1 text-sm text-mute">{CO[cur].n} ({cur}), chosen above</p>
-          <p className="mt-4 text-sm font-medium">Time period</p>
-          <div className="mt-2 flex flex-wrap gap-2">{PER.map((p, i) => <button key={p} className="pill" aria-pressed={i === per} onClick={() => setPer(i)}>{p}</button>)}</div>
-          <p className="mt-4 text-sm font-medium">Reading level</p>
-          <div className="mt-2 flex gap-2">{STY.map((p, i) => <button key={p} className="pill" aria-pressed={i === sty} onClick={() => setSty(i)}>{p}</button>)}</div>
-          <button className="grad mt-6 w-full rounded-xl py-3 font-semibold text-white disabled:opacity-60" disabled={status === 'generating'} onClick={handleGen}>Generate summary</button>
+          <p className="text-sm text-mute">
+            Generate an AI-powered explanation using the selected company's news records and analysis.
+          </p>
+
+          <p className="mt-4 text-sm font-medium">Company</p>
+          <p className="mt-1 text-sm text-mute">{CO[cur].n} ({CO[cur].s})</p>
+
+          <button
+            className="grad mt-6 w-full rounded-xl py-3 font-semibold text-white disabled:opacity-60"
+            disabled={status === 'generating'}
+            onClick={handleGen}
+          >
+            {status === 'generating' ? 'Generating Briefing...' : 'Generate AI Briefing'}
+          </button>
+
+          {status === 'error' && (
+            <p className="mt-4 text-sm text-neg">{error}</p>
+          )}
         </div>
-        
+
         <div className="card p-5 lg:col-span-3">
           {status === 'idle' && (
-            <div className="grid h-full min-h-[260px] place-items-center text-center text-mute">
-              <div><p className="fd text-lg font-semibold text-ink">No summary yet</p><p className="mt-1 text-sm">Choose a time period and reading level, then select Generate summary.</p></div>
+            <div className="grid min-h-[260px] place-items-center text-center text-mute">
+              <div>
+                <p className="fd text-lg font-semibold text-ink">No summary yet</p>
+                <p className="mt-1 text-sm">Click Generate AI Briefing to begin.</p>
+              </div>
             </div>
           )}
+
           {status === 'generating' && (
-            <div>
-              <p className="fd font-semibold">Generating summary</p>
-              <ul className="mt-3 space-y-2 text-sm">
-                {['Reading ' + items.length + ' headlines', 'Grouping by event type', 'Comparing both sentiment models', 'Writing the briefing'].map((s, j) => (
-                   <li key={j} className={j > step ? 'opacity-30' : ''}>{j < step ? 'Done: ' : j === step ? 'Now: ' : ''}{s}</li>
-                ))}
-              </ul>
+            <div className="grid min-h-[260px] place-items-center text-center">
+              <div>
+                <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-4 border-line border-t-acc"></div>
+                <p className="fd font-semibold">Generating AI Briefing</p>
+                <p className="mt-2 text-sm text-mute">Llama 3.2 is analysing the available records. Please wait...</p>
+              </div>
             </div>
           )}
+
           {status === 'generated' && (
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="fd text-lg font-semibold">{cur} briefing</h2>
-                <span className={`chip text-${cls[lab]}`} style={{ background: `color-mix(in srgb, var(--${cls[lab]}) 15%, transparent)` }}>Overall {lab}</span>
+                <h2 className="fd text-lg font-semibold">{cur} AI Market Briefing</h2>
+                <span className="chip text-pos">Generated successfully</span>
               </div>
-              <p className="text-xs text-mute">{PER[per]}, {STY[sty].toLowerCase()} style. Sample output made in your browser.</p>
-              <p className="mt-4 leading-relaxed">{typedTxt}</p>
-              <h3 className="mt-5 text-sm font-semibold">Key drivers</h3>
-              <ul className="mt-2 space-y-2">
-                {items.map((n, i) => <li key={i} className="flex flex-wrap items-center gap-2 text-sm"><EvChip e={n[1]}/><span>{n[2]}</span><SChip l={n[3]} c={n[4]}/></li>)}
-              </ul>
-              <h3 className="mt-5 text-sm font-semibold">What to watch</h3>
-              <ul className="mt-2 list-disc pl-5 text-sm text-mute">
-                {[...new Set(items.map(n => n[1]))].map((e, i) => <li key={i}>{W[e]}</li>)}
-              </ul>
+
+              <p className="mt-2 text-xs text-mute">
+                {recordCount} news records | Llama 3.2 | Local Ollama
+              </p>
+
+              {briefing.trim() ? renderBriefing() : (
+                <p className="mt-5 text-sm text-mute">The backend returned an empty briefing. Please try again.</p>
+              )}
+
+              <button className="pill mt-6" onClick={handleGen}>
+                Generate Again
+              </button>
+
+              <p className="mt-5 text-xs text-mute">
+                Disclaimer: This is an AI-generated explanation of available news and model outputs. It is not investment advice.
+              </p>
             </div>
           )}
         </div>
